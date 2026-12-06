@@ -1,0 +1,809 @@
+\documentclass[12pt]{article}
+\usepackage{float}
+\usepackage[margin=1in]{geometry}
+\usepackage{setspace}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\setstretch{1.15}
+
+\begin{document}
+
+\begin{center}
+    {\LARGE \textbf{The Inferences Are Coming From Inside the House}}\\[0.3cm]
+    {\large \textit{Inferring Private Information from Smart Home Devices}}\\[0.3cm]
+    CMSC 663 -- Data Privacy \;|\; Spring 2026 \;|\; Final Report\\[0.3cm]
+    \textbf{Team SPY Busterz:} Krish Mehta $\cdot$ Abrha Kesetebrhan $\cdot$ Ayush Rathod $\cdot$ Ajibu Pascali
+\end{center}
+
+\vspace{0.5cm}
+
+\begin{abstract}
+This project looks at the tradeoffs of using smart home devices by analyzing how smart home data can be both useful and risky at the same time. We used the CASAS smart home dataset, collected by Washington State University over the past 18 years, to train a model that predicts how long household activities last. For example, the model uses activity labels and timing information to estimate durations for activities like using the bathroom, sleeping, cooking, and when a resident leaves or enters the home. This data can help smart home automation, but the same data can also expose private routines.
+
+Our XGBoost model reached an $R^2$ score of 0.634, meaning the model was able to learn relationships between activity type, timing information, and how long activities usually lasted, with an average prediction error of 193 seconds across 27,765 activity records. The goal of the project was not only to build a useful prediction model, but also to study how the same smart home data could be exploited to reveal private information. To test this, we simulated several inference attacks using the activity logs. These attacks included reidentifying households from sleep and daily routine patterns, inferring sensitive personal behavior from bathroom and toilet activity durations, and estimating when residents were away from home using events from the cleaned dataset.
+
+To reduce these risks, we tested three privacy techniques: temporal coarsening, activity generalization, and differential privacy, where Laplace noise was added to released aggregate statistics such as average activity duration. Temporal coarsening gave the best overall balance between privacy and model usefulness by making household routines harder to distinguish while still keeping most of the model's predictive performance. One important limitation is that our differential privacy approach only protects released aggregate statistics. It does not make the raw sensor logs or the full model differentially private. The main takeaway is that privacy protection can reduce routine exposure, but it has to be applied carefully and early in the data pipeline.
+\end{abstract}
+
+\section{Introduction}
+
+Smart home devices make daily life easier by automating tasks such as turning on lights, adjusting thermostats, sending security alerts, and learning household routines. However, the same devices also collect continuous behavioral data through motion detectors, door sensors, cameras, thermostats, and voice assistants. In many smart home systems, this information may be processed outside the home by device manufacturers, cloud platforms, or third-party services. This creates a privacy concern because repeated activity patterns can reveal sensitive details about a resident's life, such as when they sleep, when they leave home, when they return, and how long they spend on certain activities.
+
+This project focuses on the tradeoff between smart home utility and privacy. The useful side of the data is that it can help a model predict how long household activities last, which can support automation tasks such as energy management, reminders, and monitoring. The risky side is that the same timestamps and activity labels can also reveal private routines if the data is shared, leaked, or analyzed by an outside party. In other words, the features that make the system useful are also the features that create privacy risk.
+
+The main question of this project is whether smart home data can remain useful while reducing the amount of private information that can be inferred from it. We use the CASAS smart home dataset to study this problem by predicting activity duration and evaluating privacy risks. The privacy risks we consider are inference risks, not traditional cyberattacks. They represent what an outside party could reasonably guess from repeated timing and activity patterns, such as household routines, sensitive activity behavior, or when residents are likely away from home.
+
+This report evaluates privacy protection as a tradeoff rather than a perfect solution. We test whether techniques such as temporal coarsening, activity generalization, and Laplace noise on released aggregate statistics can reduce routine exposure while keeping the data useful for automation. A key concern is what an adversary could infer if they gained access to exact timestamps and activity labels. Even without video or audio, repeated timing patterns can reveal when residents are asleep, away from home, eating meals, or following predictable routines. These risks show that smart home privacy is not only about direct identification; it is also about preventing outsiders from reconstructing daily life from behavioral patterns.
+
+\section{Dataset}
+
+\subsection{Source and Scale}
+
+We used the CASAS Smart Home dataset, a publicly available collection of smart home sensor logs collected by Washington State University researchers. The dataset contains timestamped sensor events from multiple home environments. These events include sensor activity such as motion detection, door activity, and optional activity labels.
+
+For this project, the important part of the dataset was how the raw sensor logs were converted into activity-duration records. The original files contain many low-level sensor readings, but the model needs one structured row per activity. To create these rows, we matched activity \texttt{begin} and \texttt{end} labels and calculated how long each activity lasted in seconds.
+
+After preprocessing, the final privacy-utility pipeline used \textbf{27,765 cleaned activity instances} for model training and evaluation. Each activity instance included the activity type, start time, day of week, month, house identifier, and duration in seconds. The final pipeline also used aggregate activity-duration features such as average and median duration for each activity type.
+
+\subsection{Raw Data Format}
+
+Each CSV row represents a single sensor event. A row may include the date, time, sensor name, sensor state, and an optional activity label. For example, the dataset may mark the start of an activity with a label such as \texttt{Sleep="begin"} and the end of that activity with \texttt{Sleep="end"}.
+
+A single activity instance is created by pairing a matching \texttt{begin} label with its corresponding \texttt{end} label. The difference between the start timestamp and end timestamp becomes the activity duration. For example, if a \texttt{Sleep} activity begins at 11:00 PM and ends at 6:30 AM, the preprocessing step converts that into one \texttt{Sleep} record with a duration of 7.5 hours.
+
+This step is important because the raw sensor stream itself is not what the model directly predicts from. The model uses the cleaned activity-level records created after matching valid start and end labels.
+
+\subsection{Preprocessing}
+
+The preprocessing step cleaned the data and converted it into a usable format for machine learning. Activities shorter than 5 seconds were removed because they were likely sensor noise, accidental triggers, or mislabeled events. Activities longer than 10,800 seconds, or 3 hours, were also removed because they could represent sensor errors, missing end labels, or extreme outliers that would distort model training.
+
+After valid activity records were extracted, categorical values such as activity type and house identifier were converted into numeric labels using \texttt{LabelEncoder}. Time features were also transformed using sine and cosine encoding for hour, day of week, and month. This was done because time is cyclical. For example, 11:00 PM and 1:00 AM are close in real life, but regular numeric encoding would make them appear far apart.
+
+\begin{table}[H]
+\centering
+\caption{Main variables used in the activity-duration model}
+\renewcommand{\arraystretch}{1.3}
+\begin{tabular}{|p{4cm}|p{9cm}|}
+\hline
+\textbf{Variable} & \textbf{Meaning} \\
+\hline
+
+\texttt{activity} & The activity label, such as \texttt{Sleep}, \texttt{Toilet}, or \texttt{Cook\_Dinner}. \\
+\hline
+
+\texttt{duration\_s} & The activity duration in seconds. This is the prediction target for the model. \\
+\hline
+
+\texttt{hour} & The hour when the activity started. \\
+\hline
+
+\texttt{day\_of\_week} & The day of the week when the activity occurred. \\
+\hline
+
+\texttt{month} & The month when the activity occurred. \\
+\hline
+
+\texttt{house\_id} & The home or site identifier extracted from the file name. \\
+\hline
+
+\texttt{act\_mean\_dur} & The average duration for that activity type, calculated from the training data. \\
+\hline
+
+\texttt{act\_median\_dur} & The median duration for that activity type, calculated from the training data. \\
+\hline
+
+\end{tabular}
+\end{table}
+
+\subsection{Why This Dataset Matters for Privacy}
+
+This dataset is useful because it allows a model to learn how long different household activities usually last. That makes it valuable for smart home automation, such as energy management, reminders, monitoring, and routine learning.
+
+However, the same data is also privacy-sensitive. Repeated timestamps and activity labels can reveal when residents sleep, leave home, return home, cook, use the bathroom, or follow predictable routines. Even without video or audio, activity timing patterns can allow an outside party to infer sensitive information about daily life. This is why the dataset is appropriate for studying the tradeoff between smart home utility and privacy risk.
+
+\subsection{Activity Distribution}
+
+After preprocessing, the final dataset contained 27,765 cleaned activity instances across the main activity classes. The table below summarizes the activity counts, approximate mean durations, and why certain activities are more privacy-sensitive than others.
+
+\begin{table}[H]
+\centering
+\caption{Activity Distribution After Preprocessing}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|p{3.3cm}|p{2cm}|p{2.5cm}|p{5.2cm}|}
+\hline
+\textbf{Activity} & \textbf{Instances} & \textbf{Mean Duration} & \textbf{Privacy Relevance} \\
+\hline
+
+\texttt{Toilet} & 3,756 & $\sim$3 min & High -- can support sensitive behavior or health-related inference. \\
+\hline
+
+\texttt{Sleep} & 2,944 & $\sim$8 h & High -- repeated sleep and wake patterns can create a household routine fingerprint. \\
+\hline
+
+\texttt{Watch\_TV} & 2,476 & $\sim$60 min & Low -- general leisure activity with lower sensitivity. \\
+\hline
+
+\texttt{Relax} & 2,278 & $\sim$40 min & Low -- general leisure activity with lower sensitivity. \\
+\hline
+
+\texttt{Leave\_Home} & 2,204 & $\sim$4.2 h & High -- can help estimate when a resident is away from home. \\
+\hline
+
+\texttt{Enter\_Home} & 2,163 & $\sim$5 min & High -- when paired with leaving events, can reveal vacancy windows. \\
+\hline
+
+\texttt{Cook\_Dinner} & 1,882 & $\sim$45 min & Low to medium -- can reveal meal routines, but is less sensitive than sleep or bathroom activity. \\
+\hline
+
+\texttt{Work\_On\_Computer} & 1,687 & $\sim$80 min & Low to medium -- may reveal work habits or productivity patterns. \\
+\hline
+
+\texttt{Wash\_Dishes} & 1,560 & $\sim$12 min & Low -- household routine activity with limited sensitivity by itself. \\
+\hline
+
+\texttt{Cook\_Breakfast} & 1,440 & $\sim$15 min & Low to medium -- can reveal morning routine patterns. \\
+\hline
+
+\texttt{Personal\_Hygiene} & 1,220 & $\sim$6 min & Medium -- personal-care activity that may reveal sensitive routine information. \\
+\hline
+
+\texttt{Cook\_Lunch} & 1,122 & $\sim$31 min & Low to medium -- can reveal meal timing patterns. \\
+\hline
+
+\texttt{Step\_Out} & 1,111 & $\sim$30 min & Medium -- can reveal short absences from the home. \\
+\hline
+
+\texttt{Read} & 970 & $\sim$40 min & Low -- general leisure activity with lower sensitivity. \\
+\hline
+
+\texttt{Phone} & 952 & $\sim$10 min & Low -- short communication-related activity. \\
+\hline
+
+\textbf{Total} & \textbf{27,765} & -- & -- \\
+\hline
+
+\end{tabular}
+\end{table}
+
+\noindent\textbf{Distribution Summary:}
+The activity distribution shows that the dataset is not balanced. The most common class, \texttt{Toilet}, has 3,756 instances, while the least common class shown, \texttt{Phone}, has 952 instances. This imbalance matters because activities with fewer examples may have less stable prediction results. We did not use a stratified train/test split in the final pipeline, so rare activities may have higher prediction error than more common activities.
+
+\noindent\textbf{Privacy Relevance:}
+The activity distribution also shows why this dataset is useful for privacy analysis. Some activities are not very sensitive by themselves, such as \texttt{Watch\_TV} or \texttt{Read}. Others, such as \texttt{Sleep}, \texttt{Toilet}, \texttt{Leave\_Home}, and \texttt{Enter\_Home}, can reveal private routines when they appear repeatedly over time. For example, sleep patterns can support routine reidentification, while leaving and entering events can help infer when a home is likely empty.
+
+\section{Duration Prediction Model}
+
+\subsection{Model Choice and Rationale}
+
+We used XGBoost to predict household activity duration. XGBoost is a gradient-boosted tree model, which means it builds many decision trees that improve step by step. Each tree tries to correct mistakes made by the previous trees. This type of model works well for structured tabular data, which matches our dataset because each row represents one cleaned activity instance.
+
+We chose this model because our data is not a raw sequence of every sensor event. Instead, the preprocessing step already converted the sensor logs into activity-level records. Each row includes information such as the activity type, house identifier, start time, day of week, month, and duration. Since the data is already organized into rows and columns, a tabular model like XGBoost is more appropriate than a sequence model such as an LSTM.
+
+The model uses a Tweedie regression objective because activity duration has two important properties. First, duration is always positive. A person cannot sleep, cook, or use the bathroom for negative time. Second, activity durations are right-skewed. Many activities are short or close to their typical duration, but some activities last much longer than usual. The Tweedie objective is useful for this type of positive, uneven duration data.
+
+In the final pipeline, the XGBoost model used 2,000 trees, a maximum depth of 7, a learning rate of 0.05, and early stopping after 50 rounds without validation improvement. Early stopping helps prevent the model from continuing to train after it stops improving.
+
+\subsection{Features Used by the Model}
+
+The model predicts \texttt{duration\_s}, which is the length of an activity in seconds. The input features describe what activity occurred, which home it came from, and when it started. The model also uses activity-level historical statistics, such as the average and median duration for each activity type. These statistics are calculated from the training data only to avoid data leakage.
+
+\begin{table}[H]
+\centering
+\caption{Features Used in the XGBoost Duration Prediction Model}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|p{3.5cm}|p{3cm}|p{6cm}|}
+\hline
+\textbf{Feature} & \textbf{Encoding} & \textbf{Purpose} \\
+\hline
+
+\texttt{activity\_enc} & Integer label & Represents the activity type, such as \texttt{Sleep}, \texttt{Toilet}, or \texttt{Cook\_Dinner}. This is the strongest signal because different activities naturally last different amounts of time. \\
+\hline
+
+\texttt{house\_enc} & Integer label & Represents the home or site identifier. This allows the model to capture household-level differences in routines. \\
+\hline
+
+\texttt{hour\_sin}, \texttt{hour\_cos} & Sine/cosine pair & Represents the hour when the activity started. Cyclic encoding helps the model understand that 11:00 PM and 1:00 AM are close in time. \\
+\hline
+
+\texttt{dow\_sin}, \texttt{dow\_cos} & Sine/cosine pair & Represents the day of the week. This helps capture differences between weekday and weekend routines. \\
+\hline
+
+\texttt{month\_sin}, \texttt{month\_cos} & Sine/cosine pair & Represents the month of the year. This helps capture possible seasonal patterns in household activity duration. \\
+\hline
+
+\texttt{act\_mean\_dur} & Numeric statistic & The average duration for that activity type, calculated from the training data only. This gives the model a general expectation for how long that activity usually lasts. \\
+\hline
+
+\texttt{act\_median\_dur} & Numeric statistic & The median duration for that activity type, calculated from the training data only. This is useful because the median is less affected by unusually long or short activities. \\
+\hline
+
+\end{tabular}
+\end{table}
+
+\subsection{Preventing Data Leakage}
+
+The per-activity mean and median duration features were calculated using only the training split. This matters because using the full dataset to calculate these statistics would allow information from the test set to influence training. That would make the model look better than it actually is. By computing these statistics only from the training data, the evaluation better reflects what the model would know in a real deployment.
+
+These aggregate statistics are also important in the privacy analysis because they show what type of summarized information may need protection before being released or shared.
+
+\subsection{Feature Ablation}
+
+To understand which groups of features helped the model most, we compared model performance as feature groups were added one at a time. This helps show whether the model was mainly learning from the activity label itself, the house identifier, historical activity-duration statistics, or time-based features.
+
+\begin{table}[H]
+\centering
+\caption{Feature Ablation Results}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|p{5.2cm}|p{2cm}|p{2.5cm}|p{3cm}|}
+\hline
+\textbf{Feature Set} & \textbf{$R^2$} & \textbf{MAE (s)} & \textbf{Marginal $R^2$ Gain} \\
+\hline
+
+Activity type only & 0.538 & 228 & Baseline \\
+\hline
+
+Activity type + House ID & 0.541 & 226 & +0.003 \\
+\hline
+
++ Per-activity mean and median duration & 0.621 & 207 & +0.080 \\
+\hline
+
++ Temporal features: hour, day, and month & 0.634 & 193 & +0.013 \\
+\hline
+
+\end{tabular}
+\end{table}
+
+The ablation results show that activity type is the strongest predictor of duration. This makes sense because activities such as \texttt{Sleep}, \texttt{Toilet}, and \texttt{Cook\_Dinner} naturally have different expected durations. Adding the house identifier provided only a small improvement, which suggests that household-specific patterns helped less than the activity label itself.
+
+The largest improvement came from adding per-activity mean and median duration features. These statistics gave the model a stronger expectation for how long each activity usually lasts. Temporal features, such as hour, day of week, and month, added a smaller but still useful improvement. These results show that activity type and activity-duration history are the main drivers of model performance.
+
+\section{Threat Model and Privacy Risk Analysis}
+
+\subsection{Primary Threat Model}
+
+The primary adversary in this project is an outside party who gains access to shared, leaked, or released smart home behavioral data. This could include a cloud service, a third-party analytics provider, a data broker, or an attacker who obtains stored smart home records after a breach. The adversary is not assumed to have direct access to the resident's local smart home hub or live sensor stream. Instead, the concern is what can be inferred from activity records or summarized behavioral statistics after the data leaves the home environment.
+
+This threat model focuses on inference rather than traditional cyberattacks. The adversary is not physically breaking into the home or directly controlling the devices. Instead, they analyze repeated activity patterns to make guesses about private routines. For example, timing records can reveal when residents usually sleep, when they leave home, when they return, or whether certain sensitive activities occur regularly.
+
+\begin{table}[H]
+\centering
+\caption{Threat Model for Shared or Leaked Smart Home Data}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|p{4cm}|p{9cm}|}
+\hline
+\textbf{Threat Model Element} & \textbf{Description} \\
+\hline
+
+Adversary & An outside party with access to shared, leaked, or released smart home behavioral data. \\
+\hline
+
+Possible examples & Cloud platform, third-party analytics provider, data broker, or attacker after a data breach. \\
+\hline
+
+Data available & Cleaned activity records, timing patterns, or aggregate behavior statistics depending on the sharing scenario. \\
+\hline
+
+Data not available & Direct access to the local smart home hub, live raw sensor stream, camera footage, or audio recordings. \\
+\hline
+
+Goal & Infer private routines, sensitive behavior, or household patterns from repeated activity data. \\
+\hline
+
+Type of risk & Pattern-based inference risk, not a traditional hacking attack. \\
+\hline
+
+\end{tabular}
+\end{table}
+
+The main privacy concern is that smart home data can reveal information even when names, addresses, or direct identifiers are removed. Repeated behavioral patterns can act like a routine fingerprint. Similar to how social media interactions can reveal someone's school or location without the person directly stating it, smart home timing data can reveal private routines without using video or audio.
+
+\subsection{Data-Sharing Scenarios}
+
+Different data-sharing situations create different levels of privacy risk. The risk increases when the shared data becomes more detailed or when it is given to parties that do not need exact routine information.
+
+\begin{table}[H]
+\centering
+\caption{Examples of Smart Home Data-Sharing Scenarios}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|p{3.5cm}|p{5cm}|p{4.5cm}|}
+\hline
+\textbf{Scenario} & \textbf{Data Exposed} & \textbf{Privacy Concern} \\
+\hline
+
+Model training or improvement & Activity records or aggregate duration statistics used to improve prediction models & Repeated patterns may reveal household routines if exact timing or duration summaries are exposed. \\
+\hline
+
+Cloud processing & Behavior summaries or activity timing data processed outside the home & The platform may learn patterns about sleep, absence, and daily routines. \\
+\hline
+
+Third-party analysis & Shared behavioral profiles, timing summaries, or routine patterns & Outside parties may infer sensitive behavior or use household routines for profiling. \\
+\hline
+
+Data breach or leak & Stored activity records or exported summaries & A malicious or curious party may reconstruct private routines from the exposed data. \\
+\hline
+
+\end{tabular}
+\end{table}
+
+\subsection{Inference Risk 1: Routine Reidentification}
+
+The first inference risk is routine reidentification. Even if a dataset removes names or direct identifiers, a household may still be recognizable from its repeated routine patterns. In this project, sleep behavior is especially important because sleep start time, wake time, and sleep duration can form a routine fingerprint.
+
+The idea is not that the data directly says who the resident is. Instead, the risk is that a household's routine may be unique enough to distinguish it from other households. If an outside party has access to repeated sleep and wake patterns, they may be able to match an anonymized record back to a known household or at least separate one household from others.
+
+In our analysis, routine reidentification is treated as a pattern-based inference test. The adversary uses repeated sleep timing and duration patterns to distinguish households. This is not a trained adversarial machine learning attack. It is a statistical inference example showing that repeated behavioral timing can remain identifying even after obvious identifiers are removed.
+
+\subsection{Inference Risk 2: Sensitive Activity Inference}
+
+The second inference risk is sensitive activity inference. Certain activity labels and durations can reveal personal behavior that residents may not expect to be exposed. Bathroom and toilet-related activities are the clearest example because they can reveal personal-care routines and potentially sensitive behavior patterns.
+
+In this project, the analysis uses toilet or bathroom duration as a simple threshold-based inference example. A longer duration does not diagnose a medical condition, and the report should not claim that it does. The more careful interpretation is that repeated long bathroom-related durations may expose a sensitive behavioral signal. An outside party could misuse that signal for profiling or further investigation, even without access to medical records.
+
+This distinction is important. The risk is not that the dataset proves someone has a health condition. The risk is that smart home activity records may reveal patterns that are private and could be misinterpreted or misused by an outside party.
+
+\subsection{Inference Risk 3: Absence and Occupancy Inference}
+
+The third inference risk is absence and occupancy inference. Smart home activity records can reveal when residents are likely home, away, asleep, or following predictable routines. In the dataset, leaving and entering activity patterns are useful for this type of inference because they can suggest when a household is unoccupied.
+
+This should be understood as a privacy risk rather than a direct physical attack claim. The concern is that an outside party with access to repeated timing data could infer likely absence windows. Those patterns could be used for profiling, targeted advertising, insurance risk scoring, or other unwanted analysis. Physical misuse is possible in theory, but it is not the main claim of this project.
+
+The important point is that timestamps turn isolated activity records into routines. A single leaving event may not reveal much, but repeated leaving and returning patterns can reveal a resident's normal schedule.
+
+\subsection{Summary of Privacy Risks}
+
+\begin{table}[H]
+\centering
+\caption{Summary of Inference Risks Considered in This Project}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|p{3.5cm}|p{4.5cm}|p{5cm}|}
+\hline
+\textbf{Inference Risk} & \textbf{Data Used} & \textbf{What Could Be Inferred} \\
+\hline
+
+Routine reidentification & Repeated sleep timing and duration patterns & A household's routine fingerprint may distinguish it from other households. \\
+\hline
+
+Sensitive activity inference & Bathroom or toilet activity labels and durations & Sensitive personal-care behavior may be exposed or misinterpreted. \\
+\hline
+
+Absence and occupancy inference & Leaving, entering, and timing patterns & An outside party may infer when residents are likely home or away. \\
+\hline
+
+Lifestyle profiling & Cooking, work, leisure, and routine patterns & Daily habits and lifestyle patterns may be reconstructed over time. \\
+\hline
+
+\end{tabular}
+\end{table}
+
+Overall, the privacy risks in this project are inference risks. They show what an outside party could reasonably guess from repeated smart home activity patterns. The analysis does not claim that these guesses are always correct or that the attacks are full cyberattacks. Instead, the goal is to show that smart home data can reveal private routines even when the data appears simple or harmless.
+
+\section{Privacy Defense Techniques}
+
+\subsection{Differential Privacy on Released Aggregate Statistics}
+
+In our implementation, differential privacy is applied only to released aggregate statistics, not to the entire smart home dataset or the full machine learning pipeline. Specifically, Laplace noise is added after calculating a true aggregate statistic, such as the average or median activity duration. The noisy value is then used as a protected statistic in the model pipeline or as a shared summary.
+
+The basic idea is:
+
+\[
+\text{noisy statistic} = \text{true statistic} + \text{Laplace}\left(0, \frac{\text{sensitivity}}{\epsilon}\right)
+\]
+
+The amount of noise depends on two values: the sensitivity of the statistic and the privacy budget, epsilon $(\epsilon)$. Smaller epsilon values add more noise, which gives stronger privacy but lowers accuracy. Larger epsilon values add less noise, which preserves more accuracy but gives weaker privacy protection.
+
+We do not add noise to raw activity labels, raw timestamps, individual sensor events, individual training examples, or XGBoost model parameters. Because of this, our approach should not be described as a fully differentially private machine learning pipeline. A more accurate description is that we apply Laplace noise to selected aggregate statistics before they are released or used outside the protected data-processing boundary.
+
+This distinction matters because differential privacy only protects the output where the noise is applied. If an outside party already has access to exact raw timestamps, activity labels, and durations, then adding noise to average and median duration statistics does not undo that exposure. In that case, the sensitive data has already leaked. Our privacy claim applies only to the released noisy aggregate statistics, not to the raw dataset or the entire model.
+
+\subsubsection{Understanding Sensitivity}
+
+Sensitivity determines how much noise differential privacy needs. It answers one question: if one record were added, removed, or changed, what is the largest possible change it could cause in the statistic we are releasing?
+
+For example, if we release the average duration of an activity, one record cannot change the average by the full duration range. It only changes a fraction of the average because the average is divided by the number of records. This is why the sensitivity for an average can be estimated as:
+
+\[
+\text{sensitivity} = \frac{\text{value range}}{\text{number of records}}
+\]
+
+In this project, activity durations were bounded between 5 seconds and 10,800 seconds. The upper bound of 10,800 seconds, or 3 hours, was used to limit extreme outliers and keep the sensitivity manageable. Without a duration cap, one unusually long activity could have a very large effect on the average, which would require much more noise.
+
+For a duration statistic, the sensitivity calculation is:
+
+\[
+\text{sensitivity} = \frac{10,800 - 5}{n}
+\]
+
+where $n$ is the number of records used to compute the statistic. If an activity has many records, each individual record has less influence on the average, so less noise is needed. If an activity has very few records, each record has more influence, so more noise is needed.
+
+\subsubsection{Laplace Noise Mechanism}
+
+We used the Laplace mechanism to add noise to aggregate statistics. The noise is sampled from a Laplace distribution:
+
+\[
+\text{noise} \sim \text{Laplace}\left(0, \frac{\text{sensitivity}}{\epsilon}\right)
+\]
+
+The released value becomes:
+
+\[
+\text{noisy statistic} = \text{true statistic} + \text{noise}
+\]
+
+Epsilon controls the privacy-utility tradeoff. A smaller epsilon means stronger privacy because more noise is added, but it also makes the statistic less accurate. A larger epsilon means less noise, which keeps the statistic more useful, but gives weaker privacy protection.
+
+\begin{itemize}
+    \item Small $\epsilon$: more noise, stronger privacy, lower model utility.
+    \item Large $\epsilon$: less noise, weaker privacy, higher model utility.
+    \item $\epsilon = \infty$: no privacy noise, baseline model performance.
+\end{itemize}
+
+\subsubsection{How This Was Used in the Project}
+
+In the final model performance pipeline, Laplace noise was added to aggregate duration features used by the model, especially the average and median duration features for each activity type. This allowed us to measure how model performance changed when the model received noisy aggregate statistics instead of exact aggregate statistics.
+
+This experiment does not mean that the raw sensor logs were protected. It only shows the privacy-utility tradeoff for noisy aggregate features. The goal was to test whether the model could still make useful duration predictions when some summarized behavioral information was made less exact.
+
+\subsubsection{Privacy Budget Sweep}
+
+To understand the tradeoff, we tested multiple epsilon values. When epsilon was very small, the noise was large and model performance dropped heavily. When epsilon was large, model performance stayed close to the baseline, but the privacy protection was weaker.
+
+\begin{table}[H]
+\centering
+\caption{Privacy Budget Sweep Results}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|p{2.5cm}|p{2cm}|p{2.5cm}|p{6cm}|}
+\hline
+\textbf{Epsilon} & \textbf{$R^2$} & \textbf{MAE (s)} & \textbf{Interpretation} \\
+\hline
+
+0.01 & 0.121 & 608 & Very strong privacy, but the model becomes much less useful. \\
+\hline
+
+0.10 & 0.341 & 412 & Strong privacy, but accuracy is still too low for useful prediction. \\
+\hline
+
+0.50 & 0.521 & 278 & Moderate privacy with some useful model performance recovered. \\
+\hline
+
+1.00 & 0.608 & 218 & Practical balance point between privacy and model utility. \\
+\hline
+
+2.00 & 0.626 & 201 & Performance is close to baseline, but privacy protection is weaker. \\
+\hline
+
+$\infty$ & 0.634 & 193 & No privacy noise; this is the unprotected baseline. \\
+\hline
+
+\end{tabular}
+\end{table}
+
+Based on this sweep, $\epsilon = 1.0$ was treated as a practical balance point in this project. It was not a perfect privacy setting, but it provided a reasonable tradeoff between privacy protection and model utility.
+
+\subsubsection{Scope of the Privacy Guarantee}
+
+The privacy guarantee in this project is limited. It applies to the noisy aggregate statistics that are released or used as protected features. It does not apply to the full raw dataset, the original timestamps, the activity labels, individual sensor events, or the XGBoost model itself.
+
+\begin{table}[H]
+\centering
+\caption{Scope of the Differential Privacy Protection}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|p{3.5cm}|p{9cm}|}
+\hline
+\textbf{Category} & \textbf{Explanation} \\
+\hline
+
+Protected & An outside party who only receives the noisy aggregate statistics has less access to exact activity-duration patterns. \\
+\hline
+
+Not protected & An outside party who already has the raw activity records can still see the exact timestamps, labels, and durations. \\
+\hline
+
+Not protected & The XGBoost model itself is not trained using a fully differentially private training method such as DP-SGD. \\
+\hline
+
+Not protected & This is not local differential privacy because noise is not added at the sensor level before aggregation. \\
+\hline
+
+\end{tabular}
+\end{table}
+
+\subsubsection{Important Limitation}
+
+The most important limitation is that our approach protects selected summaries, not the entire data pipeline. If exact smart home records are already shared with a cloud service or third party, then applying noise afterward is too late to fully protect privacy. A stronger real-world design would apply privacy protection earlier, ideally before exact behavioral data leaves the home. Future work could use local processing, local differential privacy, or federated learning with noisy model updates so that raw smart home data does not need to be centralized.
+
+\subsection{Temporal Coarsening}
+
+Temporal coarsening reduces the precision of timestamps by rounding exact activity start times into broader time windows. In our project, exact start times were rounded into 2-hour buckets. For example, an activity that started at 7:23 AM would be represented as occurring sometime between 6:00 AM and 8:00 AM.
+
+The purpose of this technique is to make routine patterns less exact while still keeping enough time-of-day information for the model. Smart home automation usually does not need millisecond or minute-level precision for every shared record. In many cases, knowing that an activity happened in the morning, afternoon, evening, or night is enough for prediction and analysis. However, exact timestamps make it easier for an adversary to reconstruct a resident's routine.
+
+The 2-hour window was chosen as a balance between privacy and utility. It keeps broad time patterns, such as morning versus evening behavior, but removes the exact timing that supports routine fingerprinting. A smaller window, such as 30 minutes, would preserve more detail but provide weaker privacy protection. A larger window, such as 4 hours, would hide more timing information but could reduce model usefulness.
+
+Temporal coarsening is especially relevant for routine reidentification. Sleep and wake patterns become easier to match when exact times are available. By rounding timestamps to 2-hour buckets, sleep profiles become less precise, making it harder to distinguish one household from another based only on timing patterns.
+
+In our results, temporal coarsening reduced routine reidentification from 87\% to 31\% while causing only a small drop in model performance. This made it one of the strongest single-technique tradeoffs in the project. The model retained most of its utility because coarse time-of-day information was still available.
+
+One limitation is that our evaluation did not fully test an adaptive adversary. An adaptive adversary could also adjust their attack to use 2-hour windows instead of exact timestamps. If that happened, the privacy gain may be smaller than the reported 87\% to 31\% reduction. This means temporal coarsening is useful, but it should not be treated as a complete privacy solution by itself.
+
+\subsection{Activity Generalization}
+
+Activity generalization reduces privacy risk by replacing specific activity labels with broader categories before model training. Instead of allowing the model or an outside party to see detailed labels such as \texttt{Toilet}, \texttt{Cook\_Breakfast}, or \texttt{Work\_On\_Computer}, those labels are grouped into broader categories such as \texttt{Bathroom}, \texttt{Kitchen}, and \texttt{Work}. This lowers the amount of sensitive detail exposed in the activity labels.
+
+The goal is not to remove all useful information from the data. The model can still learn general patterns from broader activity categories, but it no longer receives some of the most specific labels that create privacy risk.
+
+\begin{table}[H]
+\centering
+\caption{Activity Generalization Mapping}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|p{4.5cm}|p{3cm}|p{5.5cm}|}
+\hline
+\textbf{Original Label(s)} & \textbf{Generalized To} & \textbf{Privacy Motivation} \\
+\hline
+
+\texttt{Toilet}, \texttt{Personal\_Hygiene} & \texttt{Bathroom} & Reduces exposure of specific bathroom-related behavior. \\
+\hline
+
+\texttt{Cook\_Breakfast}, \texttt{Cook\_Lunch}, \texttt{Cook\_Dinner}, \texttt{Wash\_Dishes} & \texttt{Kitchen} & Reduces precision of meal timing and cooking routines. \\
+\hline
+
+\texttt{Work\_On\_Computer}, \texttt{Work\_At\_Table}, \texttt{Work\_At\_Desk} & \texttt{Work} & Reduces detailed monitoring of work habits or productivity patterns. \\
+\hline
+
+\texttt{Read}, \texttt{Watch\_TV}, \texttt{Relax}, \texttt{Phone} & \texttt{Leisure} & Reduces routine specificity for lower-risk daily activities. \\
+\hline
+
+\texttt{Leave\_Home}, \texttt{Enter\_Home} & \texttt{Movement} & Reduces the precision of occupancy-related labels. \\
+\hline
+
+\texttt{Sleep} & \texttt{Sleep} & Kept as its own category because sleep duration remains important for modeling; timing-based sleep risk is handled mainly through temporal coarsening. \\
+\hline
+
+\end{tabular}
+\end{table}
+
+Activity generalization is useful because it directly reduces the amount of detail available in the label itself. For example, after generalization, the model sees \texttt{Bathroom} instead of seeing separate labels for \texttt{Toilet} and \texttt{Personal\_Hygiene}. This makes it harder to isolate toilet-specific behavior from the activity label alone.
+
+However, generalization does not remove all privacy risk. A duration-aware adversary may still be able to make guesses from the length of the activity. For example, a \texttt{Bathroom} event lasting 12 minutes may still suggest a different behavior than a \texttt{Bathroom} event lasting 2 minutes. Therefore, generalization reduces the signal, but it does not fully eliminate inference risk when the merged activities have different duration patterns.
+
+In our results, activity generalization reduced the explicit sensitive-label signal, but it also had a measurable utility cost. The model's $R^2$ dropped from 0.634 to 0.551, and MAE increased from 193 seconds to 247 seconds. This happened because activity type is one of the strongest predictors of duration. When detailed labels are merged into broader groups, the model loses some information that helped it distinguish between activities with different typical durations.
+
+Overall, activity generalization is most useful when specific labels are sensitive and do not need to be shared in full detail. It is not the best single technique for every privacy risk, but it is valuable for reducing label-level exposure. In practice, it works best when combined with other protections, such as temporal coarsening for timestamps and noise on aggregate duration statistics.
+
+\section{Results and Privacy-Utility Tradeoffs}
+
+\subsection{Privacy-Utility Summary}
+
+The goal of this section is to compare how each privacy technique affects model usefulness and privacy risk. Model usefulness is measured using $R^2$ and MAE. Privacy risk is measured using pattern-based inference tests, not trained adversarial machine learning attacks. Because of this, the percentages should be interpreted as indicators of inference risk under our evaluation setup, not as final security guarantees.
+
+\begin{table}[H]
+\centering
+\caption{Privacy and Utility Results Compared to the Unprotected Baseline}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|p{4cm}|p{1.4cm}|p{1.8cm}|p{2.2cm}|p{2.3cm}|p{2.3cm}|}
+\hline
+\textbf{Configuration} & \textbf{$R^2$} & \textbf{MAE (s)} & \textbf{Routine Reidentification} & \textbf{Sensitive Activity Inference} & \textbf{Absence Inference} \\
+\hline
+
+Baseline: no protection & 0.634 & 193 & 87\% & 88\% & 91\% \\
+\hline
+
+Temporal coarsening & 0.621 & 201 & 31\% & 88\% & 34\% \\
+\hline
+
+Differential privacy, $\epsilon=1.0$ & 0.608 & 218 & 28\% & 88\% & 91\% \\
+\hline
+
+Activity generalization & 0.551 & 247 & 87\% & 0\% & 91\% \\
+\hline
+
+Combined techniques & 0.498 & 284 & 14\% & 0\% & 29\% \\
+\hline
+
+\end{tabular}
+\end{table}
+
+The baseline model had the strongest utility, with $R^2 = 0.634$ and an MAE of 193 seconds. However, it also exposed the highest privacy risk because it preserved detailed timing and activity information. This result supports the main idea of the project: the same data that makes smart home automation useful can also reveal private routines.
+
+Temporal coarsening gave the strongest single-technique tradeoff. It reduced routine reidentification from 87\% to 31\% and absence inference from 91\% to 34\%, while only lowering $R^2$ from 0.634 to 0.621. This shows that exact timestamps are highly privacy-sensitive. Rounding time into broader windows makes routines harder to reconstruct while still preserving enough information for useful prediction.
+
+Differential privacy at $\epsilon=1.0$ also kept the model useful, with $R^2 = 0.608$ and MAE = 218 seconds. However, this result must be interpreted carefully. In our implementation, differential privacy is applied to selected aggregate statistics, not to the full raw dataset or the entire XGBoost model. Therefore, this result shows the value of adding noise to released summaries, not proof that the whole smart home system is differentially private.
+
+Activity generalization had the largest utility cost among the single techniques. The model's $R^2$ dropped from 0.634 to 0.551 because activity labels are one of the strongest predictors of duration. However, generalization is still useful when the label itself is sensitive. For example, replacing \texttt{Toilet} with a broader label such as \texttt{Bathroom} removes the most direct toilet-specific signal from the released data. This reduces label-level exposure, although duration patterns may still allow some inference.
+
+The combined method produced the largest privacy reduction but also the largest utility loss. The model's $R^2$ dropped to 0.498 and MAE increased to 284 seconds. This makes the combined approach more appropriate for high-sensitivity situations where privacy matters more than exact prediction accuracy. For general smart home automation, temporal coarsening may be the most practical starting point because it provides strong timing privacy with only a small utility cost.
+
+\subsection{Main Takeaway}
+
+The results show that there is no perfect privacy defense. Each technique protects a different part of the data and has a different cost. Temporal coarsening protects timing patterns, activity generalization protects sensitive labels, and differential privacy protects selected aggregate statistics. The best choice depends on the situation. If the goal is everyday automation, temporal coarsening provides the best balance. If the data contains sensitive labels, activity generalization becomes important. If aggregate statistics are being shared outside the home, Laplace noise can reduce how exact those summaries are.
+
+Overall, the project shows that smart home data can remain useful after privacy protections are applied, but those protections must be chosen carefully. Privacy is not free, but the results suggest that meaningful privacy improvements are possible without completely destroying model utility.
+
+\subsection{Corrected Utility Claims}
+
+During earlier presentation work, activity generalization was described too strongly as a privacy technique with no real cost. The final results show that this was not accurate. Activity generalization does reduce label-level privacy risk, but it also lowers model performance because the model loses detailed activity labels that were useful for predicting duration.
+
+The corrected interpretation is that activity generalization is helpful for sensitive labels, but it is not free. In our results, $R^2$ dropped from 0.634 to 0.551, and MAE increased from 193 seconds to 247 seconds. This means generalization caused a real utility loss. The reason is straightforward: activity type is one of the strongest predictors of duration, so merging specific labels into broader categories removes information the model used to make better predictions.
+
+Activity generalization is most useful when the specific label itself creates privacy risk. For example, replacing \texttt{Toilet} with \texttt{Bathroom} removes the most direct toilet-specific label from the released data. However, this does not mean all sensitive inference is impossible. Duration patterns may still reveal some information. Therefore, the corrected claim is that activity generalization reduces sensitive label exposure at a measurable utility cost.
+
+\subsection{Combined Method Composition}
+
+The combined method applies the three privacy techniques together. In our pipeline, the techniques are applied in this order: temporal coarsening on timestamps, activity generalization on labels, and Laplace noise on released aggregate statistics.
+
+This order matters because each technique protects a different part of the data. Temporal coarsening reduces the precision of time-based patterns. Activity generalization reduces the detail in sensitive labels. Laplace noise reduces the exactness of selected aggregate statistics.
+
+It is important not to describe the entire combined pipeline as differentially private. Temporal coarsening and activity generalization are privacy-preserving transformations, but they do not have an epsilon privacy budget. Only the aggregate statistics that receive Laplace noise are part of the differential privacy mechanism. In other words, the combined method provides $\epsilon = 1.0$ differential privacy only for the noisy released statistics, along with additional timing and label protection from the other two techniques.
+
+The combined method produced the strongest overall privacy reduction, but it also had the largest utility cost. This makes it more appropriate for high-sensitivity settings where reducing exposure is more important than keeping the highest possible prediction accuracy.
+
+\section{Limitations}
+
+This project has several important limitations. The most important limitation is that the privacy risks were evaluated using pattern-based inference tests, not trained adversarial machine learning models. For example, routine reidentification was based on repeated timing patterns, and sensitive activity inference was based on simple duration thresholds. These tests are useful for showing that smart home data can leak private routines, but they should not be treated as final security guarantees.
+
+A stronger evaluation would train an actual adversary model, such as a classifier that tries to predict the home or household from activity timing features. That would make the privacy-risk analysis more empirical and would show whether the defenses still work against a more adaptive adversary. Because we did not run that experiment, the attack percentages in this report should be interpreted as indicators of inference risk, not confirmed real-world attack accuracy.
+
+Another major limitation is that differential privacy was applied only to selected aggregate statistics. The raw timestamps, activity labels, individual activity records, and XGBoost model parameters were not differentially private. If an adversary already has access to the raw activity records, then adding noise to released aggregate statistics does not undo that exposure. This means our DP result should be understood as protection for noisy summaries, not as full end-to-end privacy for the whole smart home pipeline.
+
+The train/test split is also a limitation. The final pipeline used an 80/20 random split, which means records from the same home may appear in both training and testing. This helps compare privacy techniques consistently, but it may overestimate how well the model generalizes to a completely new home. A stronger evaluation would use a leave-one-home-out split, where one home is held out completely for testing.
+
+The dataset itself also limits the conclusions. CASAS is a valuable smart home dataset, but it may not represent all households. Many smart home datasets are based on volunteer homes or research environments, which may not fully capture larger families, multi-generational households, different cultures, or different living arrangements. This matters because routines can vary significantly across households.
+
+Finally, some defenses were not tested against adaptive versions of the inference risks. For example, temporal coarsening reduces exact timestamp precision, but an adaptive adversary could design their analysis around the same 2-hour time buckets. We did not fully test that scenario, so the reported privacy gains from coarsening should be treated as promising but not complete.
+
+\begin{table}[H]
+\centering
+\caption{Summary of Project Limitations}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|p{4cm}|p{5cm}|p{4cm}|}
+\hline
+\textbf{Limitation} & \textbf{Impact} & \textbf{Possible Improvement} \\
+\hline
+
+Pattern-based inference tests only & The privacy-risk numbers show inference risk, but they are not results from a trained adversarial model. & Train an adversary classifier to predict household identity or sensitive patterns from activity timing features. \\
+\hline
+
+DP protects selected summaries only & The raw timestamps, labels, individual records, and model parameters are not differentially private. & Use local DP, DP-SGD, or federated learning with noisy updates. \\
+\hline
+
+Random train/test split & Records from the same home may appear in both training and testing, which may overestimate generalization. & Use leave-one-home-out evaluation. \\
+\hline
+
+Dataset representativeness & CASAS may not fully represent larger families, multi-resident homes, or different cultural routines. & Test on additional smart home datasets if available. \\
+\hline
+
+Adaptive adversary not fully tested & Defenses such as temporal coarsening may be less effective if the adversary adapts to the same transformation. & Evaluate attacks that are redesigned around coarsened timestamps and generalized labels. \\
+\hline
+
+Class imbalance & Rare activities may have less stable model performance and higher prediction error. & Use stratified evaluation and report per-activity metrics. \\
+\hline
+
+Single main model type & The final comparison focuses on XGBoost, while other models may behave differently. & Compare with sequence models or other architectures in future work. \\
+\hline
+
+\end{tabular}
+\end{table}
+
+\section{Future Work}
+
+The current project shows that smart home activity data can support both useful automation and privacy inference risks. However, several parts of the analysis could be improved with more time. The most important future work would be to evaluate the privacy defenses against stronger adversaries and more realistic deployment settings.
+
+\subsection{Adversarial Machine Learning Evaluation}
+
+The most important next step is to train an actual adversarial machine learning model. In this project, the privacy risks were evaluated using pattern-based inference tests. A stronger evaluation would train a classifier, such as logistic regression, Random Forest, or XGBoost, to predict the home or household from activity timing features.
+
+For example, an adversary model could use per-home activity timing histograms, sleep patterns, activity counts, and duration summaries to predict \texttt{house\_id}. The model could then be evaluated before and after each privacy defense using accuracy, confusion matrices, precision, recall, and ROC curves. This would replace pattern-based estimates with measured adversarial performance.
+
+\subsection{Leave-One-Home-Out Evaluation}
+
+Another important improvement is to replace the random 80/20 train/test split with leave-one-home-out evaluation. In the current pipeline, records from the same home may appear in both training and testing. This makes the evaluation useful for comparing privacy techniques, but it may not fully measure how well the model generalizes to a completely new household.
+
+A leave-one-home-out setup would train the model on several homes and test it on one unseen home. This would better reflect a real deployment scenario where a model trained on existing households is applied to a new smart home.
+
+\subsection{Local Differential Privacy}
+
+Future work should also test local differential privacy. In the current project, noise is added to selected aggregate statistics after the data has already been processed. Local differential privacy would add noise earlier, before exact behavioral data leaves the home or smart home hub.
+
+This would provide stronger protection because the cloud platform or outside data recipient would never receive the exact raw values. However, local DP usually requires more noise than central DP, which may reduce model utility. A useful future experiment would compare local DP and central DP at similar privacy levels to measure how much accuracy is lost.
+
+\subsection{Federated Learning}
+
+Federated learning is another possible improvement. Instead of sending raw smart home data to a central server, each home would train a local model on its own data. Only model updates would be shared and combined across homes.
+
+This changes the privacy threat model because the central server would not directly receive each home’s raw activity records. However, model updates can still leak information, so federated learning would likely need to be combined with differential privacy or secure aggregation. Future work could compare whether a federated model achieves similar $R^2$ and MAE to the centralized XGBoost model.
+
+\subsection{Longitudinal Routine Analysis}
+
+The CASAS dataset spans multiple years, which creates an opportunity to study how household routines change over time. A future version of this project could segment the data by year or time period and measure whether sleep schedules, activity durations, or absence patterns stay stable.
+
+This would help answer an important privacy question: do routine fingerprints become stronger as an adversary collects more historical data? If routines remain stable over time, then long-term smart home data may create greater privacy risk than short-term data.
+
+\subsection{Testing Adaptive Adversaries}
+
+Future work should also test adaptive adversaries. For example, temporal coarsening reduces exact timestamp precision by rounding activity times into 2-hour windows. However, an adaptive adversary could design their attack using the same 2-hour windows instead of relying on exact timestamps.
+
+Testing adaptive attacks would show whether the privacy gains remain strong when the adversary knows the defense being used. This would make the privacy-risk evaluation more realistic and more defensible.
+
+\subsection{Overall Future Direction}
+
+Overall, the next version of this project should move from pattern-based privacy estimates toward adversarial machine learning evaluation and stronger privacy architectures. The most valuable improvements would be: training a real adversary classifier, testing leave-one-home-out generalization, applying local differential privacy, and exploring federated learning. These steps would make the project more realistic and would better show whether smart home privacy protections hold up against stronger attacks.
+
+\section{Conclusion}
+
+This project examined the privacy-utility tradeoff in smart home activity data. We used the CASAS smart home dataset to build an activity-duration prediction model and then evaluated what private information could be inferred from the same type of timing and activity data. The XGBoost model with a Tweedie objective achieved an $R^2$ score of 0.634 on 27,765 cleaned activity instances, which provided a useful baseline for measuring the cost of privacy protections.
+
+The privacy analysis showed that smart home activity records can reveal more than simple device usage. Repeated sleep patterns can support routine reidentification, bathroom-related durations can expose sensitive behavioral signals, and leaving or entering patterns can suggest when residents are likely away from home. These results should be understood as pattern-based inference risks rather than full adversarial machine learning attacks. They show what an outside party could reasonably infer from repeated activity patterns, but they are not final security guarantees.
+
+The three privacy techniques each protected a different part of the data. Temporal coarsening reduced timestamp precision and gave the best single-technique tradeoff, lowering routine reidentification risk while causing only a small drop in model performance. Activity generalization reduced exposure from sensitive labels, but it also had a larger utility cost because activity type is one of the strongest predictors of duration. Differential privacy was applied to selected released aggregate statistics by adding Laplace noise, which reduced the exactness of those summaries. However, this DP protection applies only to the noisy aggregate statistics, not to the raw sensor logs or the full XGBoost model.
+
+The combined method produced the strongest overall privacy reduction, but it also caused the largest utility loss. This shows the central tradeoff of the project: privacy protection can reduce routine exposure, but it also removes or distorts information that helps the model make accurate predictions. There is no single perfect defense. The best approach depends on the sensitivity of the data and the level of accuracy required by the smart home application.
+
+Overall, the project shows that privacy and smart home automation can coexist, but only if privacy protections are designed into the data pipeline intentionally. For general automation, temporal coarsening is a practical starting point because it reduces timing precision with limited impact on model utility. For sensitive activity labels, activity generalization is useful. When aggregate statistics are released or shared, Laplace noise can reduce how exact those summaries are. Future work should strengthen this analysis by testing trained adversarial models, leave-one-home-out evaluation, local differential privacy, and federated learning.
+
+\section{Related Work}
+
+Dwork (2006) introduced differential privacy as a formal guarantee that limits how much an analysis output can change when a single record is added or removed. In practice, differential privacy adds calibrated noise, such as Laplace or Gaussian noise, to statistics or model outputs so useful information can still be released while reducing individual inference risk. In our project, we apply the Laplace mechanism to aggregate activity-duration statistics at the data-sharing boundary, not to raw sensor events or model parameters. This means the DP guarantee applies to the released noisy statistics, not to the full training process or the entire model.
+
+Apthorpe et al. (2017) showed that smart home activity can be inferred even from encrypted network traffic by analyzing timing, packet sizes, and traffic patterns. This supports the main concern in our project: smart home data can reveal behavior even when it does not include direct identifiers, video, or audio. Our work operates at the labeled activity-record level, which is one abstraction above raw network or sensor streams. We are not claiming to protect raw network traffic; that would require earlier protections such as local differential privacy or device-level defenses.
+
+Narayanan and Shmatikov (2008) demonstrated that supposedly anonymous Netflix ratings data could be reidentified by linking behavioral patterns with outside information. Their work shows that removing names or direct identifiers is not always enough when the remaining data still contains unique patterns. Our routine reidentification analysis follows the same general idea. Instead of movie ratings, we look at smart home behavioral timing patterns, such as sleep start time, wake time, and activity duration, which can act as a household routine fingerprint.
+
+CASAS smart home research provides the dataset foundation for this project. CASAS datasets use sensor-based activity records from instrumented homes to study activity recognition, routine learning, and smart home automation. Our project builds on this type of activity data, but shifts the focus toward the privacy-utility tradeoff: the same timing and activity features that help predict activity duration can also reveal private routines.
+
+Chen and Guestrin (2016) introduced XGBoost as a scalable tree-boosting method for structured data. This is relevant because our cleaned activity records form a tabular dataset, with each row representing one activity instance and features such as activity type, time, house identifier, and duration statistics. Scikit-learn was also used for preprocessing, train/test splitting, encoding, and evaluation metrics.
+
+\begin{thebibliography}{9}
+
+\bibitem{casasDataset}
+CASAS Smart Home Dataset. Zenodo record 15708568. Washington State University Center for Advanced Studies in Adaptive Systems.
+
+\bibitem{cook2013}
+Cook, D. J., Krishnan, N. C., and Rashidi, P. (2013). Activity discovery and activity recognition: A new partnership. \textit{IEEE Transactions on Cybernetics, 43}(3), 820--828.
+
+\bibitem{dwork2006}
+Dwork, C. (2006). Differential privacy. In \textit{Proceedings of the International Colloquium on Automata, Languages, and Programming}. Lecture Notes in Computer Science, 4052, 1--12.
+
+\bibitem{apthorpe2017}
+Apthorpe, N., Reisman, D., and Feamster, N. (2017). A smart home is no castle: Privacy vulnerabilities of encrypted IoT traffic. \textit{arXiv preprint arXiv:1705.06805}.
+
+\bibitem{narayanan2008}
+Narayanan, A., and Shmatikov, V. (2008). Robust de-anonymization of large sparse datasets. In \textit{Proceedings of the IEEE Symposium on Security and Privacy}, 111--125.
+
+\bibitem{xgboost2016}
+Chen, T., and Guestrin, C. (2016). XGBoost: A scalable tree boosting system. In \textit{Proceedings of the ACM SIGKDD International Conference on Knowledge Discovery and Data Mining}, 785--794.
+
+\bibitem{sklearn2011}
+Pedregosa, F., et al. (2011). Scikit-learn: Machine learning in Python. \textit{Journal of Machine Learning Research, 12}, 2825--2830.
+\end{thebibliography}
+
+\section{Team Contributions}
+
+The project was completed as a team effort, with each member contributing to different parts of the research, modeling, presentation, and final report.
+
+\begin{table}[H]
+\centering
+\caption{Team Member Contributions}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{|p{4cm}|p{9cm}|}
+\hline
+\textbf{Team Member} & \textbf{Contribution} \\
+\hline
+
+Ajibu Pascali & Revised the full final report for clarity, organization, and consistency. Also created and improved the final presentation slides. \\
+\hline
+
+Krish Mehta & Trained the machine learning models, generated the graphs and visualizations, and provided most of the technical modeling and analysis content for the report. \\
+\hline
+
+Ayush Rathod & Helped with research and contributed to the background and supporting material for the project. \\
+\hline
+
+Abrha Kesetebrhan & Helped keep the team organized, coordinated meetings, and contributed to research and project planning. \\
+\hline
+
+\end{tabular}
+\end{table}
+\end{document}
