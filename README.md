@@ -2,6 +2,7 @@
 ### Inferring Private Information from Smart Home Devices
 
 **CMSC 663: Data Privacy · Spring 2026 · Final Project**
+
 **Team SPY Busterz:** Krish Mehta · Abrha Kesetebrhan · Ayush Rathod · Ajibu Pascali
 
 **Full report:** [report/smart-home-privacy-final-report.pdf](report/smart-home-privacy-final-report.pdf)
